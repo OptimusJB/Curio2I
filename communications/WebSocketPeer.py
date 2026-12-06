@@ -3,6 +3,7 @@ import asyncio
 import websockets
 from websockets.asyncio.server import serve
 import json
+import time
 
 # zone macros
 PING_TIME = 5   # temps entre les ping
@@ -18,12 +19,14 @@ class WebSocketPeer:
     # TODO faire une fonction d'envoi qui vérifie la taille avant envoi
     def __init__(self):
         self.connexion_active = None    # une seule connexion autorisée
+        self.last_ping = 0
 
         # type handler contient toutes les fonctions à appeler selon le type de requête
-        # note : toutes les fonctions doivent avoir en paramètre uniquement self et websocket
-        self.type_handler = {"try_connexion":self.try_connexion}
+        # note : toutes les fonctions doivent avoir en paramètre uniquement self, websocket et data
+        self.type_handler = {"ping":self.ping}
 
-    async def try_connexion(self, websocket):
+    async def ping(self, websocket, data):
+        print("Ping reçu")
         pass
 
     async def handler(self, websocket:websockets.ServerConnection):
@@ -32,45 +35,69 @@ class WebSocketPeer:
         # si une connexion est déjà active, on l'arrête
         if (self.connexion_active is not None):
             print(f"Tentative de connexion par {websocket.remote_address} alors que quelqu'un est déjà connecté")
-            await websocket.send("&ALREADY_CONNECTED&")
+            await websocket.send(json.dumps({"type":"already connected"}))
             await websocket.close()
             return
 
         print(f"Nouvelle connexion par {websocket.remote_address}")
         self.connexion_active = websocket
 
-        async for message in websocket:
-            if isinstance(message, str):
-                # message texte reçu
-                # normalement c'est du json de la forme {"type", ...}
-                try:
-                    requete = json.loads(message)
-                except json.JSONDecodeError:
-                    print(f"Erreur lors de la transformation en json, le message était : {message}")
-                    break   # on coupe la connexion
+        # on reset le temps
+        self.last_ping = time.time()
 
-                # on fait quelques vérifications de conformité de la requête
-                if "type" not in requete.keys():
-                    print(f"La requête ne contient pas la clé 'type', le message était {message}")
-                    break
+        try:
+            async for message in websocket:
+                # on reset le temps
+                self.last_ping = time.time()
 
-                if requete["type"] not in self.type_handler.keys():
-                    print(f"Le type de la requête n'existe pas, le message était {message}")
-                    break
+                if isinstance(message, str):
+                    # message texte reçu
+                    # normalement c'est du json de la forme {"type", ...}
+                    try:
+                        requete = json.loads(message)
+                    except json.JSONDecodeError:
+                        print(f"Erreur lors de la transformation en json, le message était : {message}")
+                        break   # on coupe la connexion
 
-                # on appelle la bonne fonction en fonction du type de la requête
-                self.type_handler[requete["type"]](websocket)
+                    # on fait quelques vérifications de conformité de la requête
+                    if "type" not in requete.keys():
+                        print(f"La requête ne contient pas la clé 'type', le message était {message}")
+                        break
 
-            else:
-                # bytes reçus
-                pass
-            await websocket.send(message)
+                    if requete["type"] not in self.type_handler.keys():
+                        print(f"Le type de la requête n'existe pas, le message était {message}")
+                        break
 
-        self.connexion_active = None
-        print("Connexion fermée")
+                    # on appelle la bonne fonction en fonction du type de la requête
+                    await self.type_handler[requete["type"]](websocket, message)
+
+                else:
+                    # bytes reçus
+                    pass
+        finally:
+            self.connexion_active = None
+            print("Connexion fermée")
+
+    async def timeout_check(self):
+        while True:
+            if self.connexion_active is not None:
+                # on check le temps depuis le dernier ping
+                if time.time() - self.last_ping > TIMEOUT_TIME:
+                    print("Timeout déclenché")
+                    await self.connexion_active.close()
+                    continue
+
+                # on envoie un ping
+                await self.connexion_active.send(json.dumps({"type":"ping"}))
+
+            await asyncio.sleep(PING_TIME)
 
     async def main(self):
-        server = await serve(self.handler, "localhost", 25565, ping_interval=5, ping_timeout=20, write_limit=(LIMITE_BASSE, LIMITE_HAUTE), max_queue=PAQUETS_ENTRANT_EN_ATTENTE_MAX, max_size=TAILLE_PAQUET)
+        # création du serveur avec les différents paramètres
+        server = await serve(self.handler, "localhost", 25565, ping_interval=None, ping_timeout=None, write_limit=(LIMITE_HAUTE, LIMITE_BASSE), max_queue=PAQUETS_ENTRANT_EN_ATTENTE_MAX, max_size=TAILLE_PAQUET)
+
+        # lancement de la boucle de ping
+        timeout = asyncio.create_task(self.timeout_check())
         print("serveur démarré")
         await server.serve_forever()
 
