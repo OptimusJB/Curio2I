@@ -44,6 +44,12 @@ func check_timeout():
 			# on envoie un ping
 			socket.send_text(JSON.stringify({"type":"ping"}))
 			last_ping_sent = Time.get_ticks_msec()
+		
+		# on check le timeout
+		if (Time.get_ticks_msec() - last_ping_received) / 1000 > TIMEOUT_TIME:
+			print("timeout déclenché")
+			socket.close()
+			return
 			
 func boucle():
 	while true:
@@ -53,6 +59,7 @@ func boucle():
 		if state == WebSocketPeer.STATE_OPEN:
 			#while socket.get_available_packet_count():
 			if socket.get_available_packet_count():
+				last_ping_received = Time.get_ticks_msec()
 				#check_timeout()
 				var paquet = socket.get_packet()
 				if socket.was_string_packet():
@@ -65,18 +72,21 @@ func boucle():
 						push_error("parsing JSON échoué. Message : %s" % paquet)
 						# on ferme la connexion
 						socket.close()
-						break
+						continue
+						#break
 					
 					# on fait quelques vérifications de conformité
 					if "type" not in data.keys():
 						push_error("la clé 'type' est absente. Message : %s" % paquet)
 						socket.close()
-						break
+						continue
+						#break
 						
 					if data["type"] not in type_handler.keys():
 						push_error("le type demandé n'est pas présent dans type_handler. Message : %s" % paquet)
 						socket.close()
-						break
+						continue
+						#break
 					
 					# on appelle la fonction correspondante
 					type_handler[data["type"]].call(data)

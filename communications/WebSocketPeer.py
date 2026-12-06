@@ -88,7 +88,12 @@ class WebSocketPeer:
                     continue
 
                 # on envoie un ping
-                await self.connexion_active.send(json.dumps({"type":"ping"}))
+                try:
+                    # on met un try au cas où la connexion a été fermée entre temps
+                    await self.connexion_active.send(json.dumps({"type":"ping"}))
+                except websockets.ConnectionClosed:
+                    pass
+
 
             await asyncio.sleep(PING_TIME)
 
