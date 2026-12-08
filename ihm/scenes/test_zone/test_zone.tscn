@@ -8,3 +8,8 @@ anchors_preset = 0
 offset_right = 40.0
 offset_bottom = 40.0
 script = ExtResource("1_qkr0e")
+
+[node name="TextureRect" type="TextureRect" parent="." unique_id=770678604]
+layout_mode = 0
+offset_right = 40.0
+offset_bottom = 40.0

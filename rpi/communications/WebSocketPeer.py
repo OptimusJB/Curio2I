@@ -177,6 +177,11 @@ class WebSocketPeer:
             return -1
 
         if isinstance(element_envoi, dict):
+            # on vérifie que type est présent
+            if "type" not in element_envoi.keys():
+                print(f"envoyer : la clé 'type' n'est pas dans le json et est donc ignoré : {element_envoi}")
+                return 0
+
             # c'est un dictionnaire
             element_envoi = json.dumps(element_envoi)
 
