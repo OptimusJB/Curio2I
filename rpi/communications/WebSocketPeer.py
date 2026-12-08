@@ -30,6 +30,8 @@ class WebSocketPeer:
         self._send_queue = {}    # contient des Queue : chaque module a sa liste identifiée par sa clé (voir Camera.py pour exemple)
         self._receive_queue = {} # contient des Queue : chaque module a sa liste identifiée par sa clé
 
+        self.data = bytearray() # séquence de bytes mutable
+
     async def ping(self, websocket, data):
         print("Ping reçu")
         pass
@@ -37,15 +39,15 @@ class WebSocketPeer:
     def est_utilisateur_connecte(self) -> bool:
         return self.connexion_active is not None
 
-    def add_io_queues(self, nom_module:str, taille_max:int):
+    def add_io_queues(self, nom_module:str):
         # fonction qui permet à un module d'écouter et envoyer des commandes sur le réseau
 
         # on vérifie d'abord si le nom de module existe déjà
         if nom_module in self._send_queue.keys() or nom_module in self._receive_queue.keys():
             raise ValueError(f"le nom de module '{nom_module}' est déjà pris")
 
-        self._send_queue[nom_module] = asyncio.Queue(maxsize=taille_max)
-        self._receive_queue[nom_module] = asyncio.Queue(maxsize=taille_max)
+        self._send_queue[nom_module] = asyncio.Queue(maxsize=0)
+        self._receive_queue[nom_module] = asyncio.Queue(maxsize=0)
 
     def get_input_queue(self, nom_module:str):
         # fonction qui permet de récupérer la Queue contenant les données venant du serveur
@@ -73,9 +75,9 @@ class WebSocketPeer:
     def io_queues_send_reset(self):
         # fonction envoie à tous les modules une commande de reset
         for queue in self._receive_queue.values():
-            queue.put_nowait(self.create_commande({"type":"reset"}, bytes()))  # normalement ne crash pas car on l'appelle juste après io_queues_full_clear
+            queue.put_nowait(self.create_commande({"type":"reset"}, bytearray()))  # normalement ne crash pas car on l'appelle juste après io_queues_full_clear
 
-    def create_commande(self, commande:dict, data:bytes):
+    def create_commande(self, commande:dict, data:bytearray):
         # fonction qui renvoie une commande valide à envoyer aux modules
         if not "type" in commande.keys():
             raise ValueError(f"la clé 'type' n'est pas dans la commande : {commande}")
@@ -120,14 +122,25 @@ class WebSocketPeer:
                         print(f"Le type de la requête n'existe pas, le message était {message}")
                         break
 
-                    # on appelle la bonne fonction en fonction du type de la requête
-                    await self.type_handler[requete["type"]](websocket, message)
+                    # si la requête contient un for, c'est pour un module, sinon c'est pour websocketpeer
+                    if "for" in requete.keys:
+                        if requete["for"] not in self._receive_queue.keys():
+                            print(f"Le destinataire du for n'existe pas, le message était {message}")
+                            break
+
+                        # on met la requête dans la queue correspondante
+                        self._receive_queue[requete["for"]].put_nowait(self.create_commande(requete, self.data))
+                        self.data.clear()
+                    else:
+                        # on appelle la bonne fonction en fonction du type de la requête
+                        await self.type_handler[requete["type"]](websocket, message)
 
                 else:
-                    # bytes reçus
-                    pass
+                    # bytes reçus, on l'ajoute au data
+                    self.data.extend(message)
         finally:
             self.connexion_active = None
+            self.data.clear()
 
             # on clear les queues
             # note : les queues sont toujours là, elles sont juste vidées
