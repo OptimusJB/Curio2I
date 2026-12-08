@@ -1,0 +1,266 @@
+import asyncio
+
+import websockets
+from websockets.asyncio.server import serve
+import json
+import time
+
+# zone macros
+PING_TIME = 5   # temps entre les ping
+TIMEOUT_TIME = 20   # temps limite où la connexion est fermée si aucun pong n'est reçu
+
+LIMITE_HAUTE = 256 * 1024 # activation backpressure
+LIMITE_BASSE = 64 * 1024 # désactivation backpressure
+
+TAILLE_PAQUET = 64 * 1024  # 65536 octets (64ko)
+
+TAILLE_MAX_PAQUET_ENTRANT = TAILLE_PAQUET * 2
+PAQUETS_ENTRANT_EN_ATTENTE_MAX = 100    # backpressure si atteint
+
+class WebSocketPeer:
+    # TODO faire une fonction d'envoi qui vérifie la taille avant envoi
+    def __init__(self):
+        self.connexion_active = None    # une seule connexion autorisée
+        self.last_ping = 0
+
+        # type handler contient toutes les fonctions à appeler selon le type de requête
+        # note : toutes les fonctions doivent avoir en paramètre uniquement self, websocket et data
+        self.type_handler = {"ping":self.ping}
+
+        self._send_queue = {}    # contient des Queue : chaque module a sa liste identifiée par sa clé (voir Camera.py pour exemple)
+        self._receive_queue = {} # contient des Queue : chaque module a sa liste identifiée par sa clé
+
+    async def ping(self, websocket, data):
+        print("Ping reçu")
+        pass
+
+    def est_utilisateur_connecte(self) -> bool:
+        return self.connexion_active is not None
+
+    def add_io_queues(self, nom_module:str, taille_max:int):
+        # fonction qui permet à un module d'écouter et envoyer des commandes sur le réseau
+
+        # on vérifie d'abord si le nom de module existe déjà
+        if nom_module in self._send_queue.keys() or nom_module in self._receive_queue.keys():
+            raise ValueError(f"le nom de module '{nom_module}' est déjà pris")
+
+        self._send_queue[nom_module] = asyncio.Queue(maxsize=taille_max)
+        self._receive_queue[nom_module] = asyncio.Queue(maxsize=taille_max)
+
+    def get_input_queue(self, nom_module:str):
+        # fonction qui permet de récupérer la Queue contenant les données venant du serveur
+        # retourne None si le nom du module n'existe pas
+        if nom_module not in self._receive_queue.keys():
+            return None
+        return self._receive_queue[nom_module]
+
+    def get_output_queue(self, nom_module:str):
+        # fonction qui permet de récupérer la Queue contenant les données à envoyer sur le réseau
+        # retourne None si le nom du module n'existe pas
+        if nom_module not in self._send_queue.keys():
+            return None
+        return self._send_queue[nom_module]
+
+    def io_queues_full_clear(self):
+        # fonction qui vide les queues
+        for queue in self._send_queue.values():
+            while not queue.empty():
+                queue.get_nowait()
+        for queue in self._receive_queue.values():
+            while not queue.empty():
+                queue.get_nowait()
+
+    def io_queues_send_reset(self):
+        # fonction envoie à tous les modules une commande de reset
+        for queue in self._receive_queue.values():
+            queue.put_nowait(self.create_commande({"type":"reset"}, bytes()))  # normalement ne crash pas car on l'appelle juste après io_queues_full_clear
+
+    def create_commande(self, commande:dict, data:bytes):
+        # fonction qui renvoie une commande valide à envoyer aux modules
+        if not "type" in commande.keys():
+            raise ValueError(f"la clé 'type' n'est pas dans la commande : {commande}")
+        return {"commande":commande, "data":data}
+
+    async def handler(self, websocket:websockets.ServerConnection):
+        # fonction appelée à chaque connexion
+
+        # si une connexion est déjà active, on l'arrête
+        if (self.connexion_active is not None):
+            print(f"Tentative de connexion par {websocket.remote_address} alors que quelqu'un est déjà connecté")
+            await self.envoyer(json.dumps({"type":"already connected"}))
+            await websocket.close()
+            return
+
+        print(f"Nouvelle connexion par {websocket.remote_address}")
+        self.connexion_active = websocket
+
+        # on reset le temps
+        self.last_ping = time.time()
+
+        try:
+            async for message in websocket: # boucle infinie
+                # on reset le temps
+                self.last_ping = time.time()
+
+                if isinstance(message, str):
+                    # message texte reçu
+                    # normalement c'est du json de la forme {"type", ...}
+                    try:
+                        requete = json.loads(message)
+                    except json.JSONDecodeError:
+                        print(f"Erreur lors de la transformation en json, le message était : {message}")
+                        break   # on coupe la connexion
+
+                    # on fait quelques vérifications de conformité de la requête
+                    if "type" not in requete.keys():
+                        print(f"La requête ne contient pas la clé 'type', le message était {message}")
+                        break
+
+                    if requete["type"] not in self.type_handler.keys():
+                        print(f"Le type de la requête n'existe pas, le message était {message}")
+                        break
+
+                    # on appelle la bonne fonction en fonction du type de la requête
+                    await self.type_handler[requete["type"]](websocket, message)
+
+                else:
+                    # bytes reçus
+                    pass
+        finally:
+            self.connexion_active = None
+
+            # on clear les queues
+            # note : les queues sont toujours là, elles sont juste vidées
+            self.io_queues_full_clear()
+            # on envoie aussi un reset aux modules
+            self.io_queues_send_reset()
+
+            print("Connexion fermée")
+
+    async def timeout_check(self):
+        while True:
+            if self.connexion_active is not None:
+                # on check le temps depuis le dernier ping
+                if time.time() - self.last_ping > TIMEOUT_TIME:
+                    print("Timeout déclenché")
+                    await self.connexion_active.close()
+                    continue
+
+                # on envoie un ping
+                try:
+                    # on met un try au cas où la connexion a été fermée entre temps
+                    await self.envoyer(json.dumps({"type":"ping"}))
+                except websockets.ConnectionClosed:
+                    pass
+
+            await asyncio.sleep(PING_TIME)
+
+    async def envoyer(self, element_envoi) -> int:
+        # fonction qui vérifie la conformité de l'élément à envoyer, puis l'envoi sur le réseau
+        # renvoie 1 si le message a été envoyé (connexion active), 0 si paquet invalide, -1 si réseau perdu entre temps
+        # element_envoi doit être soit un dictionnaire (JSON) soit une séquence d'octets (bytes)
+        if self.connexion_active is None:
+            print("envoyer : pas de connexion active")
+            return -1
+
+        if isinstance(element_envoi, dict):
+            # c'est un dictionnaire
+            element_envoi = json.dumps(element_envoi)
+
+            # on vérifie la taille
+            taille = len(bytes(element_envoi, "utf-8"))
+            if taille > TAILLE_PAQUET:
+                print(f"Attention : le json à envoyer dépasse la taille maximale d'un paquet {taille} > {TAILLE_PAQUET} et est donc ignoré. Envisagez d'envoyer les données sous forme de bytes")
+                return 0
+
+            # on envoie
+            try:
+                await self.connexion_active.send(element_envoi)
+            except websockets.ConnectionClosed:
+                print("échec de l'envoi du message : connexion fermée entre temps")
+                return -1
+
+        elif isinstance(element_envoi, bytes):
+            # c'est une suite d'octets
+            # on découpe les bytes pour faire des morceaux de TAILLE_PAQUET bytes
+            mv = memoryview(element_envoi)  # on utilise memoryview car cela permet de ne pas tout recopier dans un tableau --> rapide
+            liste_paquets = []
+            for i in range(0, len(mv), TAILLE_PAQUET):
+                liste_paquets.append(mv[i:i+TAILLE_PAQUET])
+
+            for paquet in liste_paquets:
+                try:
+                    await self.connexion_active.send(paquet)
+                except websockets.ConnectionClosed:
+                    print("échec de l'envoi du message : connexion fermée entre temps")
+                    return -1
+        else:
+            print("Attention : l'élément à envoyer n'est ni un json, ni une suite d'octets, et est donc ignoré")
+            return 0
+
+        return 1
+
+    async def boucle_envoi(self):
+        # ATTENTION à appeler à la fin de l'initialisation de tous les modules
+        # car les Queue concernées ne changent pas lors du await
+        # fonction qui récupère un élément parmi les queues disponibles et qui l'envoie
+        queues_tasks = []
+        try:
+            while True:
+                # si le serveur n'est pas connecté, on attend et on recommence
+                if self.connexion_active is None:
+                    await asyncio.sleep(1)
+                    continue
+
+                queues_tasks.clear()
+                # on redécouvre les queues (c'est uniquement à ce moment que les nouvelles arrivent
+                for element in self._send_queue.values():
+                    queues_tasks.append(asyncio.create_task(element.get()))
+
+                # si la liste des queues est vide, on attend et on recommence
+                if len(queues_tasks) == 0:
+                    await asyncio.sleep(1)
+                    continue
+
+                # on attend qu'une queue ne soit pas vide
+                done, pending = await asyncio.wait(queues_tasks, return_when=asyncio.FIRST_COMPLETED)
+
+                for task in pending:
+                    task.cancel()   # on annule les get non terminées
+                if pending:
+                    # on attend que les get se terminent
+                    # note : comme gather prend une tâche par paramètre et non une liste, on utilise *
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+                for task in done:
+                    element_envoi = task.result()
+                    if await self.envoyer(element_envoi) == -1:
+                        # erreur réseau, on stoppe tout
+                        continue
+
+        finally:
+            # on arrête les potentielles tâches encore en cours
+            for task in queues_tasks:
+                task.cancel()
+            if queues_tasks:
+                await asyncio.gather(*queues_tasks, return_exceptions=True)
+
+
+    async def main(self):
+        # création du serveur avec les différents paramètres
+        server = await serve(self.handler, "localhost", 25565, ping_interval=None, ping_timeout=None, write_limit=(LIMITE_HAUTE, LIMITE_BASSE), max_queue=PAQUETS_ENTRANT_EN_ATTENTE_MAX, max_size=TAILLE_MAX_PAQUET_ENTRANT)
+
+        # lancement de la boucle de ping
+        timeout = asyncio.create_task(self.timeout_check())
+        print("serveur démarré")
+        await server.serve_forever()
+
+    def start(self):
+        return asyncio.create_task(self.main())
+
+    def start_envoi(self):
+        # à appeler à la toute fin de main
+        asyncio.create_task(self.boucle_envoi())
+
+
+websocketpeer = WebSocketPeer()
