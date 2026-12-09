@@ -1,6 +1,7 @@
 [gd_scene format=3 uid="uid://xir3xl7iq2gn"]
 
 [ext_resource type="Script" uid="uid://1vp3y55mvt3j" path="res://scenes/test_zone/client.gd" id="1_qkr0e"]
+[ext_resource type="Script" uid="uid://c06valxf7utkf" path="res://scenes/test_zone/texture_rect.gd" id="2_g0k0w"]
 
 [node name="test_zone" type="Control" unique_id=1821674036]
 layout_mode = 3
@@ -11,5 +12,14 @@ script = ExtResource("1_qkr0e")
 
 [node name="TextureRect" type="TextureRect" parent="." unique_id=770678604]
 layout_mode = 0
-offset_right = 40.0
-offset_bottom = 40.0
+offset_right = 639.0
+offset_bottom = 402.0
+expand_mode = 2
+stretch_mode = 5
+script = ExtResource("2_g0k0w")
+
+[node name="Timer" type="Timer" parent="TextureRect" unique_id=1782473389]
+wait_time = 3.0
+autostart = true
+
+[connection signal="timeout" from="TextureRect/Timer" to="TextureRect" method="_on_timer_timeout"]

@@ -2,13 +2,11 @@ import time
 import io
 import picamera2
 import asyncio
-import websockets
 from communications.WebSocketPeer import websocketpeer
 
 LIMITE_QUEUE_HAUTE = 5     # nombre d'images en attente d'envoi qui déclenche le freinage (valeur instantanée)
 LIMITE_QUEUE_BASSE = 1     # on reprend la capture quand la file est redescendue à ce niveau,
                            # et on ne remonte les fps que si l'attente lissée reste sous cette valeur
-TAILLE_QUEUE_MAX = 2 * LIMITE_QUEUE_HAUTE   # sécurité : la mémoire reste bornée même si la régulation a un défaut
 
 FACTEUR_FREINAGE = 0.7     # le fps est multiplié par ce facteur à chaque backpressure
 LISSAGE = 0.3              # poids de la mesure la plus récente dans la moyenne exponentielle
@@ -16,13 +14,19 @@ LISSAGE = 0.3              # poids de la mesure la plus récente dans la moyenne
 MAX_FPS = 60
 MIN_FPS = 1
 
+QUALITY = 70    # nombre entre 0 et 100. 100 est la meilleure qualité d'image
+
 class Camera:
     # Classe permettant de gérer la caméra branchée en CSI
 
     def __init__(self):
         self.picam2 = picamera2.Picamera2()
-        self.config = self.picam2.create_still_configuration(main={"size": (1920, 1080)})
+        self.config = self.picam2.create_video_configuration(
+            main={"size": (1920, 1080), "format": "RGB888"},
+            controls={"FrameDurationLimits": (int((1/MAX_FPS)*1e6), int((1/MAX_FPS)*1e6))},
+        )
         self.picam2.configure(self.config)
+        self.picam2.options["quality"] = QUALITY
 
         self.fps = 30
         self.max_fps = MAX_FPS
@@ -33,7 +37,7 @@ class Camera:
         self.calme = 0              # nombre d'images capturées de suite avec une file d'attente sous la limite basse
 
         # type handler doit uniquement contenir des fonctions async prenant en seul paramètre la requête
-        self.type_handler = {"reset":self.reset, "set_max_fps":self.set_fps_max}
+        self.type_handler = {"reset":self.reset, "set_fps_max":self.set_fps_max}
 
     def start_camera(self):
         self.picam2.start()
@@ -42,7 +46,6 @@ class Camera:
         self.picam2.stop()
 
     def capture_and_get(self) -> bytes:
-        # capture directement en mémoire (pas de fichier intermédiaire)
         buf = io.BytesIO()
         self.picam2.capture_file(buf, format="jpeg")
         return buf.getvalue()
@@ -80,11 +83,11 @@ class Camera:
         # version où on vide tout
         if attente >= LIMITE_QUEUE_HAUTE:
             # backpressure : réaction immédiate sur les fps
-            self.fps = max(MIN_FPS, self.fps * FACTEUR_FREINAGE)
+            self.fps = max(MIN_FPS, round(self.fps * FACTEUR_FREINAGE))
             self.calme = 0
 
             # on vide la queue
-            queue = websocketpeer.send_queue["camera"]
+            queue = websocketpeer.get_output_queue("camera")
             while not queue.empty():
                 queue.get_nowait()
 
@@ -124,13 +127,17 @@ class Camera:
                 # TODO ajouter un vérificateur d'option activé
                 image = await asyncio.to_thread(self.capture_and_get)  # dans un thread séparé car la capture est bloquante
 
+                # on vérifie que le client est toujours connecté (il peut s'être déconnecté entre temps
+                if websocketpeer.connexion_active is None:
+                    continue
+
                 try:
-                    queue.put_nowait(image)
+                    queue.put_nowait(websocketpeer.create_commande({"type":"camera_image"}, image))
                 except asyncio.QueueFull:
                     print("Queue caméra pleine !")    # ne devrait pas arriver, la régulation freine bien avant
 
         finally:    # permet de gérer le stop lors du ctrl c (asyncio.CancelledError)
-            self.stop()
+            self.stop_camera()
             self.picam2.close()
 
     async def reset(self, requete:dict):
@@ -141,7 +148,14 @@ class Camera:
 
     async def set_fps_max(self, requete:dict):
         # il s'agit normalement d'une requête du client pour caler le débit à ses fps
-        self.max_fps = requete["commande"]["fps"]
+        # les fps_max ne peuvent pas dépasser FPS_MAX
+        new_fps = int(requete["commande"]["fps"])
+        new_fps = max(new_fps, MIN_FPS)
+        new_fps = min(new_fps, MAX_FPS)
+        self.max_fps = new_fps
+
+        # on change aussi les fps actuels, car reguler ne fait que les augmenter
+        self.fps = min(self.max_fps, self.fps)
 
     async def command_handler(self):
         queue = websocketpeer.get_input_queue("camera")
@@ -151,10 +165,12 @@ class Camera:
             # on vérifie que la requete est valide
             if not (isinstance(requete, dict) and "commande" in requete.keys() and "data" in requete.keys() and isinstance(requete["commande"], dict) and "type" in requete["commande"].keys()):
                 print(f"Caméra : requête invalide : {requete}")
+                continue
 
             # traitement de la requête ici
             if requete["commande"]["type"] not in self.type_handler.keys():
                 print(f"Caméra : type invalide : {requete}")
+                continue
 
             await self.type_handler[requete["commande"]["type"]](requete)
 
