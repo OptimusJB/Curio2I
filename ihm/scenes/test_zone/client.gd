@@ -152,7 +152,7 @@ func se_connecter():
 	if socket.get_ready_state() != socket.STATE_CLOSED:
 		push_error("socket déjà en mode connecté")
 		return
-	socket.connect_to_url("ws://localhost:25565")
+	socket.connect_to_url("ws://192.168.1.56:25565")
 	connecting = true
 	last_ping_received = Time.get_ticks_msec()
 
