@@ -161,7 +161,7 @@ class Camera:
 
     def start(self):
         websocketpeer.add_io_queues("camera")
-        asyncio.create_task(self.boucle())
-        asyncio.create_task(self.command_handler())
+        self.tache_boucle = asyncio.create_task(self.boucle())
+        self.tache_command_hanler = asyncio.create_task(self.command_handler())
 
 camera = Camera()

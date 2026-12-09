@@ -24,7 +24,7 @@ class WebSocketPeer:
         self.last_ping = 0
 
         # type handler contient toutes les fonctions à appeler selon le type de requête
-        # note : toutes les fonctions doivent avoir en paramètre uniquement self, websocket et data
+        # note : toutes les fonctions doivent avoir en paramètre uniquement self et requête (de la forme {"commande":{"type"}, "data"}
         self.type_handler = {"ping":self.ping}
 
         self._send_queue = {}    # contient des Queue : chaque module a sa liste identifiée par sa clé (voir Camera.py pour exemple)
@@ -32,7 +32,7 @@ class WebSocketPeer:
 
         self.data = bytearray() # séquence de bytes mutable
 
-    async def ping(self, websocket, data):
+    async def ping(self, requete):
         print("Ping reçu")
         pass
 
@@ -77,7 +77,13 @@ class WebSocketPeer:
         for queue in self._receive_queue.values():
             queue.put_nowait(self.create_commande({"type":"reset"}, bytearray()))  # normalement ne crash pas car on l'appelle juste après io_queues_full_clear
 
-    def create_commande(self, commande:dict, data:bytearray):
+    def create_commande(self, commande:dict, data):
+        # fonction qui crée un dictionnaire pouvant être envoyé vers le client où vers les modules
+        # data peut être égal à un memoryview, bytearray ou bytes
+        # ATTENTION l'élément data n'est pas copié (memoryview et bytearray)
+        if not (isinstance(commande, dict) and isinstance(data, (bytearray, bytes, memoryview))):
+            raise ValueError(f"commande ou data invalide, commande={commande}, data={data}")
+
         # fonction qui renvoie une commande valide à envoyer aux modules
         if not "type" in commande.keys():
             raise ValueError(f"la clé 'type' n'est pas dans la commande : {commande}")
@@ -89,7 +95,7 @@ class WebSocketPeer:
         # si une connexion est déjà active, on l'arrête
         if (self.connexion_active is not None):
             print(f"Tentative de connexion par {websocket.remote_address} alors que quelqu'un est déjà connecté")
-            await self.envoyer(json.dumps({"type":"already connected"}))
+            await self.envoyer(websocket, self.create_commande({"type":"already connected"}, bytearray()))
             await websocket.close()
             return
 
@@ -97,12 +103,12 @@ class WebSocketPeer:
         self.connexion_active = websocket
 
         # on reset le temps
-        self.last_ping = time.time()
+        self.last_ping = time.monotonic()
 
         try:
             async for message in websocket: # boucle infinie
                 # on reset le temps
-                self.last_ping = time.time()
+                self.last_ping = time.monotonic()
 
                 if isinstance(message, str):
                     # message texte reçu
@@ -111,33 +117,48 @@ class WebSocketPeer:
                         requete = json.loads(message)
                     except json.JSONDecodeError:
                         print(f"Erreur lors de la transformation en json, le message était : {message}")
+                        await websocket.close(1008, "Parsing JSON échoué")
                         break   # on coupe la connexion
 
                     # on fait quelques vérifications de conformité de la requête
-                    if "type" not in requete.keys():
-                        print(f"La requête ne contient pas la clé 'type', le message était {message}")
+                    if not isinstance(requete, dict):
+                        print(f"La requête n'est pas un dict, le message était {message}")
+                        await websocket.close(1008, "La requête n'est pas un dict")
                         break
 
-                    if requete["type"] not in self.type_handler.keys():
-                        print(f"Le type de la requête n'existe pas, le message était {message}")
+                    if "type" not in requete.keys():
+                        print(f"La requête ne contient pas la clé 'type', le message était {message}")
+                        await websocket.close(1008, "La requête ne contient pas la clé 'type'")
                         break
 
                     # si la requête contient un for, c'est pour un module, sinon c'est pour websocketpeer
-                    if "for" in requete.keys:
+                    if "for" in requete.keys():
                         if requete["for"] not in self._receive_queue.keys():
                             print(f"Le destinataire du for n'existe pas, le message était {message}")
+                            await websocket.close(1008, "Le destinataire du for n'existe pas")
                             break
 
                         # on met la requête dans la queue correspondante
-                        self._receive_queue[requete["for"]].put_nowait(self.create_commande(requete, self.data))
+                        self._receive_queue[requete["for"]].put_nowait(self.create_commande(requete, self.data.copy()))
                         self.data.clear()
+
+                    elif requete["type"] not in self.type_handler.keys():   # on le teste après for, car le type n'est pas forcément dans type_handler
+                        print(f"Le type de la requête n'existe pas, le message était {message}")
+                        await websocket.close(1008, "type invalide")
+                        break
+
                     else:
                         # on appelle la bonne fonction en fonction du type de la requête
-                        await self.type_handler[requete["type"]](websocket, message)
+                        await self.type_handler[requete["type"]](self.create_commande(requete, self.data.copy()))
+                        self.data.clear()
 
                 else:
                     # bytes reçus, on l'ajoute au data
                     self.data.extend(message)
+
+        except websockets.ConnectionClosed:
+            pass
+
         finally:
             self.connexion_active = None
             self.data.clear()
@@ -150,71 +171,86 @@ class WebSocketPeer:
 
             print("Connexion fermée")
 
+
     async def timeout_check(self):
         while True:
+            await asyncio.sleep(PING_TIME)
+
             if self.connexion_active is not None:
                 # on check le temps depuis le dernier ping
-                if time.time() - self.last_ping > TIMEOUT_TIME:
+                if time.monotonic() - self.last_ping > TIMEOUT_TIME:
                     print("Timeout déclenché")
                     await self.connexion_active.close()
                     continue
 
                 # on envoie un ping
+                """
                 try:
-                    # on met un try au cas où la connexion a été fermée entre temps
-                    await self.envoyer(json.dumps({"type":"ping"}))
+                    await self.envoyer({"type":"ping"})
                 except websockets.ConnectionClosed:
                     pass
+                """
+                self.get_output_queue("serveur").put_nowait(self.create_commande({"type":"ping"}, bytearray()))
 
-            await asyncio.sleep(PING_TIME)
-
-    async def envoyer(self, element_envoi) -> int:
+    async def envoyer(self, websocket, element_envoi:dict) -> int:
         # fonction qui vérifie la conformité de l'élément à envoyer, puis l'envoi sur le réseau
         # renvoie 1 si le message a été envoyé (connexion active), 0 si paquet invalide, -1 si réseau perdu entre temps
-        # element_envoi doit être soit un dictionnaire (JSON) soit une séquence d'octets (bytes)
-        if self.connexion_active is None:
-            print("envoyer : pas de connexion active")
+        # element_envoi doit être soit un dictionnaire de requête (généré avec self.create_commande)
+        if websocket is None:
+            print("envoyer : websocket invalide")
             return -1
 
-        if isinstance(element_envoi, dict):
-            # on vérifie que type est présent
-            if "type" not in element_envoi.keys():
-                print(f"envoyer : la clé 'type' n'est pas dans le json et est donc ignoré : {element_envoi}")
-                return 0
+        # on vérifie que c'est un dict
+        if not isinstance(element_envoi, dict):
+            print(f"envoyer : element_envoi n'est pas un dict et est donc ignoré : {element_envoi}")
+            return 0
 
-            # c'est un dictionnaire
-            element_envoi = json.dumps(element_envoi)
+        # on vérifie que type est présent
+        if "commande" not in element_envoi or "data" not in element_envoi.keys():
+            print(f"envoyer : element_envoi invalide (clé commande ou data absente) et donc ignoré : {element_envoi}")
+            return 0
 
-            # on vérifie la taille
-            taille = len(bytes(element_envoi, "utf-8"))
-            if taille > TAILLE_PAQUET:
-                print(f"Attention : le json à envoyer dépasse la taille maximale d'un paquet {taille} > {TAILLE_PAQUET} et est donc ignoré. Envisagez d'envoyer les données sous forme de bytes")
-                return 0
+        commande = element_envoi["commande"]
+        data = element_envoi["data"]
 
-            # on envoie
+        # on vérifie que commande est un dict
+        if not isinstance(commande, dict):
+            print(f"envoyer : la commande n'est pas un dict et est donc ignorée : {commande}")
+            return 0
+
+        # on vérifie que data est une séquence de bytes
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            print(f"envoyer : data n'est pas une séquence de bytes et est donc ignorée : {data}")
+            return 0
+
+        # on vérifie la conformité de la commande
+        if "type" not in commande.keys():
+            print(f"envoyer : la clé 'type' n'est pas dans la commande et est donc ignoré : {commande}")
+            return 0
+
+        commande_str = json.dumps(commande)
+
+        # on vérifie la taille
+        taille = len(bytes(commande_str, "utf-8"))
+        if taille > TAILLE_PAQUET:
+            print(f"Attention : le json à envoyer dépasse la taille maximale d'un paquet {taille} > {TAILLE_PAQUET} et est donc ignoré. Envisagez d'envoyer les données sous forme de bytes")
+            return 0
+
+        liste_paquets = []
+
+        # on découpe les bytes pour faire des morceaux de TAILLE_PAQUET bytes
+        mv = memoryview(data)  # on utilise memoryview car cela permet de ne pas tout recopier dans un tableau --> rapide
+        for i in range(0, len(mv), TAILLE_PAQUET):
+            liste_paquets.append(mv[i:i+TAILLE_PAQUET])
+
+        liste_paquets.append(commande_str)
+
+        for paquet in liste_paquets:
             try:
-                await self.connexion_active.send(element_envoi)
+                await websocket.send(paquet)
             except websockets.ConnectionClosed:
                 print("échec de l'envoi du message : connexion fermée entre temps")
                 return -1
-
-        elif isinstance(element_envoi, bytes):
-            # c'est une suite d'octets
-            # on découpe les bytes pour faire des morceaux de TAILLE_PAQUET bytes
-            mv = memoryview(element_envoi)  # on utilise memoryview car cela permet de ne pas tout recopier dans un tableau --> rapide
-            liste_paquets = []
-            for i in range(0, len(mv), TAILLE_PAQUET):
-                liste_paquets.append(mv[i:i+TAILLE_PAQUET])
-
-            for paquet in liste_paquets:
-                try:
-                    await self.connexion_active.send(paquet)
-                except websockets.ConnectionClosed:
-                    print("échec de l'envoi du message : connexion fermée entre temps")
-                    return -1
-        else:
-            print("Attention : l'élément à envoyer n'est ni un json, ni une suite d'octets, et est donc ignoré")
-            return 0
 
         return 1
 
@@ -252,9 +288,9 @@ class WebSocketPeer:
 
                 for task in done:
                     element_envoi = task.result()
-                    if await self.envoyer(element_envoi) == -1:
+                    if await self.envoyer(self.connexion_active, element_envoi) == -1:
                         # erreur réseau, on stoppe tout
-                        continue
+                        break
 
         finally:
             # on arrête les potentielles tâches encore en cours
@@ -269,16 +305,17 @@ class WebSocketPeer:
         server = await serve(self.handler, "localhost", 25565, ping_interval=None, ping_timeout=None, write_limit=(LIMITE_HAUTE, LIMITE_BASSE), max_queue=PAQUETS_ENTRANT_EN_ATTENTE_MAX, max_size=TAILLE_MAX_PAQUET_ENTRANT)
 
         # lancement de la boucle de ping
-        timeout = asyncio.create_task(self.timeout_check())
+        self.timeout = asyncio.create_task(self.timeout_check())
         print("serveur démarré")
         await server.serve_forever()
 
     def start(self):
+        self.add_io_queues("serveur")
         return asyncio.create_task(self.main())
 
     def start_envoi(self):
         # à appeler à la toute fin de main
-        asyncio.create_task(self.boucle_envoi())
+        self.envoi = asyncio.create_task(self.boucle_envoi())   # on le met dans un attribut pour garder une référence et éviter le garbage collector
 
 
 websocketpeer = WebSocketPeer()
