@@ -42,6 +42,8 @@ class WebSocketPeer:
 
         self.data = bytearray() # séquence de bytes mutable
 
+        self.input_queue, self.output_queue = None, None
+
     async def ping(self, requete):
         print("Ping reçu")
         pass
@@ -50,30 +52,33 @@ class WebSocketPeer:
         try:
             # on check d'abord le cooldown
             if time.monotonic() - self.pin_cooldown < COOLDOWN_PIN:
-                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"cooldown", "type": "try_pin"}, bytearray()))
+                self.output_queue.put_nowait(self.create_commande({"rep":"cooldown", "type": "try_pin"}, bytearray()))
+                await self.connexion_active.close(4002, "cooldown")
                 return
 
             pin = str(requete["commande"]["pin"])
             if pin == str(save.get_save("pin")):
                 # l'utilisateur peut se connecter
                 self.pin_bon = True
-                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"good", "type": "try_pin"}, bytearray()))
+                self.output_queue.put_nowait(self.create_commande({"rep":"good", "type": "try_pin"}, bytearray()))
             else:
-                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"bad", "type": "try_pin"}, bytearray()))
+                self.output_queue.put_nowait(self.create_commande({"rep":"bad", "type": "try_pin"}, bytearray()))
                 self.pin_cooldown = time.monotonic()
+                await self.connexion_active.close(4003, "bad")
         except Exception as e:
             print(f"try_pin error : {e}")
-            self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"bad", "type": "try_pin"}, bytearray()))
+            self.output_queue.put_nowait(self.create_commande({"rep":"bad", "type": "try_pin"}, bytearray()))
+            await self.connexion_active.close(4002, "bad")
 
     async def changer_pin(self, requete):
         try:
             if save.set_save("pin", str(requete["commande"]["pin"])):
-                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"good", "type": "changer_pin"}, bytearray()))
+                self.output_queue.put_nowait(self.create_commande({"rep":"good", "type": "changer_pin"}, bytearray()))
             else:
-                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep": "bad", "type": "changer_pin"}, bytearray()))
+                self.output_queue.put_nowait(self.create_commande({"rep": "bad", "type": "changer_pin"}, bytearray()))
         except Exception as e:
             print(f"changer_pin error : {e}")
-            self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"bad", "type": "changer_pin"}, bytearray()))
+            self.output_queue.put_nowait(self.create_commande({"rep":"bad", "type": "changer_pin"}, bytearray()))
 
     def est_utilisateur_connecte(self, websocket) -> bool:
         return self.connexion_active is not None and self.pin_bon and self.connexion_active == websocket
@@ -92,14 +97,16 @@ class WebSocketPeer:
         self._send_queue[nom_module] = asyncio.Queue(maxsize=0)
         self._receive_queue[nom_module] = asyncio.Queue(maxsize=0)
 
-    def get_input_queue(self, nom_module:str):
+        return self._receive_queue[nom_module], self._send_queue[nom_module]
+
+    def __get_input_queue(self, nom_module:str):
         # fonction qui permet de récupérer la Queue contenant les données venant du serveur
         # retourne None si le nom du module n'existe pas
         if nom_module not in self._receive_queue.keys():
             return None
         return self._receive_queue[nom_module]
 
-    def get_output_queue(self, nom_module:str):
+    def __get_output_queue(self, nom_module:str):
         # fonction qui permet de récupérer la Queue contenant les données à envoyer sur le réseau
         # retourne None si le nom du module n'existe pas
         if nom_module not in self._send_queue.keys():
@@ -114,6 +121,15 @@ class WebSocketPeer:
         for queue in self._receive_queue.values():
             while not queue.empty():
                 queue.get_nowait()
+
+    def io_queues_full_replace(self):
+        # fonction remplace les queues
+        for nom_module in self._send_queue.keys():
+            self._send_queue[nom_module] = asyncio.Queue(maxsize=0)
+        for nom_module in self._receive_queue.keys():
+            old_input = self._receive_queue[nom_module]
+            self._receive_queue[nom_module] = asyncio.Queue(maxsize=0)
+            old_input.put_nowait(self.create_commande({"type":"new_queues", "output":self._send_queue[nom_module], "input":self._receive_queue[nom_module]}, bytearray()))
 
     def io_queues_send_reset(self):
         # fonction envoie à tous les modules une commande de reset
@@ -152,7 +168,9 @@ class WebSocketPeer:
             return
 
         print(f"Nouvelle connexion par {websocket.remote_address}")
-        #self.io_queues_full_clear()  # on jette tout ce qui a été déposé hors connexion
+        self.io_queues_full_replace()  # on jette tout ce qui a été déposé hors connexion
+        self.input_queue = self.__get_input_queue("serveur")
+        self.output_queue = self.__get_output_queue("serveur")
         self.connexion_active = websocket
 
         # on reset le temps
@@ -190,6 +208,11 @@ class WebSocketPeer:
                     if not self.pin_bon and (not requete["type"] in self.type_without_pin or "for" in requete.keys()):
                         print(f"La requête ne peut pas être exécutée sans avoir envoyé le pin, le message était {message}")
                         await websocket.close(1008, "pin requis")
+                        break
+
+                    if requete["type"] in ("new_queues", "reset"):
+                        print(f"La requête contient un type réservé, le message était {message}")
+                        await websocket.close(1008, "type réservé")
                         break
 
                     # si la requête contient un for, c'est pour un module, sinon c'est pour websocketpeer
@@ -261,7 +284,7 @@ class WebSocketPeer:
                 except websockets.ConnectionClosed:
                     pass
                 """
-                self.get_output_queue("serveur").put_nowait(self.create_commande({"type":"ping"}, bytearray()))
+                self.output_queue.put_nowait(self.create_commande({"type":"ping"}, bytearray()))
 
     async def envoyer(self, websocket, element_envoi:dict) -> int:
         # fonction qui vérifie la conformité de l'élément à envoyer, puis l'envoi sur le réseau
@@ -348,7 +371,7 @@ class WebSocketPeer:
                     continue
 
                 # on attend qu'une queue ne soit pas vide
-                done, pending = await asyncio.wait(queues_tasks, return_when=asyncio.FIRST_COMPLETED)
+                done, pending = await asyncio.wait(queues_tasks, timeout=1, return_when=asyncio.FIRST_COMPLETED)    # timeout à 1 pour éviter de bloquer quand on change les queues
 
                 for task in pending:
                     task.cancel()   # on annule les get non terminées
@@ -386,7 +409,7 @@ class WebSocketPeer:
         await server.serve_forever()
 
     def start(self):
-        self.add_io_queues("serveur")
+        self.input_queue, self.output_queue = self.add_io_queues("serveur")
         return asyncio.create_task(self.main())
 
     def start_envoi(self):

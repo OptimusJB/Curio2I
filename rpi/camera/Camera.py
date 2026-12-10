@@ -41,9 +41,19 @@ class Camera:
         self.calme = 0              # nombre d'images capturées de suite avec une file d'attente sous la limite basse
 
         # type handler doit uniquement contenir des fonctions async prenant en seul paramètre la requête
-        self.type_handler = {"reset":self.reset, "set_fps_max":self.set_fps_max, "set_backpressure_priority": self.set_backpressure_priority}
+        self.type_handler = {"new_queues":self.changer_queues, "reset":self.reset, "set_fps_max":self.set_fps_max, "set_backpressure_priority": self.set_backpressure_priority}
 
         self.capture = None   # contient la tâche de capture
+
+        self.input_queue = None
+        self.output_queue = None
+
+    async def changer_queues(self, requete:dict):
+        try:
+            self.input_queue = requete["commande"]["input"]
+            self.output_queue = requete["commande"]["output"]
+        except Exception as e:
+            print(f"Caméra changer_queues error : {e}")
 
     async def set_backpressure_priority(self, requete: dict):
         nom = requete["commande"].get("priority")
@@ -133,9 +143,8 @@ class Camera:
             self.calme = 0
 
             # on vide la queue
-            queue = websocketpeer.get_output_queue("camera")
-            while not queue.empty():
-                queue.get_nowait()
+            while not self.output_queue.empty():
+                self.output_queue.get_nowait()
 
             # on reset l'attente (pour éviter de trigger plusieurs fois la condition)
             self.attente_lissee = 0
@@ -164,8 +173,6 @@ class Camera:
         return True
 
     async def boucle(self):
-        queue = websocketpeer.get_output_queue("camera")
-
         self.start_camera()
         print("Caméra démarrée")
 
@@ -182,7 +189,7 @@ class Camera:
                     self.calme = 0
                     continue
 
-                if not self.reguler(queue.qsize()):
+                if not self.reguler(self.output_queue.qsize()):
                     continue
 
                 # TODO ajouter un vérificateur d'option activé
@@ -196,7 +203,7 @@ class Camera:
                     continue
 
                 try:
-                    queue.put_nowait(websocketpeer.create_commande({"type":"camera_image"}, image))
+                    self.output_queue.put_nowait(websocketpeer.create_commande({"type":"camera_image"}, image))
                 except asyncio.QueueFull:
                     print("Queue caméra pleine !")    # ne devrait pas arriver, la régulation freine bien avant
                 self.capture = None
@@ -216,9 +223,8 @@ class Camera:
         self.calme = 0
 
     async def command_handler(self):
-        queue = websocketpeer.get_input_queue("camera")
         while True:
-            requete = await queue.get()
+            requete = await self.input_queue.get()
 
             # on vérifie que la requete est valide
             if not (isinstance(requete, dict) and "commande" in requete.keys() and "data" in requete.keys() and isinstance(requete["commande"], dict) and "type" in requete["commande"].keys()):
@@ -237,7 +243,7 @@ class Camera:
 
 
     def start(self):
-        websocketpeer.add_io_queues("camera")
+        self.input_queue, self.output_queue = websocketpeer.add_io_queues("camera")
         self.tache_boucle = asyncio.create_task(self.boucle())
         self.tache_command_hanler = asyncio.create_task(self.command_handler())
 
