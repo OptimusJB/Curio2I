@@ -95,8 +95,8 @@ class WebSocketPeer:
         # si une connexion est déjà active, on l'arrête
         if (self.connexion_active is not None):
             print(f"Tentative de connexion par {websocket.remote_address} alors que quelqu'un est déjà connecté")
-            await self.envoyer(websocket, self.create_commande({"type":"already connected"}, bytearray()))
-            await websocket.close()
+            #await self.envoyer(websocket, self.create_commande({"type":"already connected"}, bytearray()))
+            await websocket.close(4001, "already connected")
             return
 
         print(f"Nouvelle connexion par {websocket.remote_address}")
@@ -302,7 +302,7 @@ class WebSocketPeer:
 
     async def main(self):
         # création du serveur avec les différents paramètres
-        server = await serve(self.handler, "localhost", 25565, ping_interval=None, ping_timeout=None, write_limit=(LIMITE_HAUTE, LIMITE_BASSE), max_queue=PAQUETS_ENTRANT_EN_ATTENTE_MAX, max_size=TAILLE_MAX_PAQUET_ENTRANT)
+        server = await serve(self.handler, "0.0.0.0", 25565, ping_interval=None, ping_timeout=None, write_limit=(LIMITE_HAUTE, LIMITE_BASSE), max_queue=PAQUETS_ENTRANT_EN_ATTENTE_MAX, max_size=TAILLE_MAX_PAQUET_ENTRANT)
 
         # lancement de la boucle de ping
         self.timeout = asyncio.create_task(self.timeout_check())

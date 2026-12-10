@@ -8,13 +8,14 @@ LIMITE_QUEUE_HAUTE = 5     # nombre d'images en attente d'envoi qui déclenche l
 LIMITE_QUEUE_BASSE = 1     # on reprend la capture quand la file est redescendue à ce niveau,
                            # et on ne remonte les fps que si l'attente lissée reste sous cette valeur
 
-FACTEUR_FREINAGE = 0.7     # le fps est multiplié par ce facteur à chaque backpressure
+FACTEUR_FREINAGE = 0.7     # le fps / quality est multiplié par ce facteur à chaque backpressure
 LISSAGE = 0.3              # poids de la mesure la plus récente dans la moyenne exponentielle
 
 MAX_FPS = 60
 MIN_FPS = 1
 
-QUALITY = 70    # nombre entre 0 et 100. 100 est la meilleure qualité d'image
+MAX_QUALITY = 70    # nombre entre 0 et 100. 100 est la meilleure qualité d'image
+MIN_QUALITY = 20
 
 class Camera:
     # Classe permettant de gérer la caméra branchée en CSI
@@ -26,7 +27,10 @@ class Camera:
             controls={"FrameDurationLimits": (int((1/MAX_FPS)*1e6), int((1/MAX_FPS)*1e6))},
         )
         self.picam2.configure(self.config)
-        self.picam2.options["quality"] = QUALITY
+        self.change_quality(MAX_QUALITY)
+
+        self.table_backpressure_priority = {0:"fps", 1:"quality"}
+        self.backpressure_priority = 0  # détermine qui des fps ou de la qualité sera baissée en premier en cas de backpressure
 
         self.fps = 30
         self.max_fps = MAX_FPS
@@ -37,7 +41,37 @@ class Camera:
         self.calme = 0              # nombre d'images capturées de suite avec une file d'attente sous la limite basse
 
         # type handler doit uniquement contenir des fonctions async prenant en seul paramètre la requête
-        self.type_handler = {"reset":self.reset, "set_fps_max":self.set_fps_max}
+        self.type_handler = {"reset":self.reset, "set_fps_max":self.set_fps_max, "set_backpressure_priority": self.set_backpressure_priority}
+
+        self.capture = None   # contient la tâche de capture
+
+    async def set_backpressure_priority(self, requete: dict):
+        nom = requete["commande"].get("priority")
+        for cle, valeur in self.table_backpressure_priority.items():
+            if valeur == nom:
+                self.backpressure_priority = cle
+                return
+        print(f"Caméra : priorité invalide : {requete}")
+
+    async def set_fps_max(self, requete:dict):
+        # il s'agit normalement d'une requête du client pour caler le débit à ses fps
+        # les fps_max ne peuvent pas dépasser FPS_MAX
+        new_fps = int(requete["commande"]["fps"])
+        new_fps = max(new_fps, MIN_FPS)
+        new_fps = min(new_fps, MAX_FPS)
+        self.max_fps = new_fps
+
+        # on change aussi les fps actuels, car reguler ne fait que les augmenter
+        self.fps = min(self.max_fps, self.fps)
+
+    def change_quality(self, new_quality:int):
+        if not isinstance(new_quality, int):
+            raise ValueError(f"new_quality n'est pas un int : {new_quality}")
+        if not (0<=new_quality<=100):
+            raise ValueError(f"new_quality n'est pas compris entre 0 et 100 : {new_quality}")
+
+        self.quality = new_quality
+        self.picam2.options["quality"] = new_quality
 
     def start_camera(self):
         self.picam2.start()
@@ -82,8 +116,20 @@ class Camera:
 
         # version où on vide tout
         if attente >= LIMITE_QUEUE_HAUTE:
-            # backpressure : réaction immédiate sur les fps
-            self.fps = max(MIN_FPS, round(self.fps * FACTEUR_FREINAGE))
+            # backpressure : réaction immédiate sur les fps ou la quality
+            priority = self.table_backpressure_priority[self.backpressure_priority]
+            if priority == "fps":
+                if self.fps == MIN_FPS:
+                    # les fps sont déjà au minimum, on baisse la qualité à la place
+                    self.change_quality(max(MIN_QUALITY, round(self.quality * FACTEUR_FREINAGE)))
+                else:
+                    self.fps = max(MIN_FPS, round(self.fps * FACTEUR_FREINAGE))
+            else:
+                if self.quality == MIN_QUALITY:
+                    # la qualité est déjà au minimum, on baisse les fps à la place
+                    self.fps = max(MIN_FPS, round(self.fps * FACTEUR_FREINAGE))
+                else:
+                    self.change_quality(max(MIN_QUALITY, round(self.quality * FACTEUR_FREINAGE)))
             self.calme = 0
 
             # on vide la queue
@@ -94,11 +140,24 @@ class Camera:
             # on reset l'attente (pour éviter de trigger plusieurs fois la condition)
             self.attente_lissee = 0
 
-        # on remonte doucement (environ +1 fps par seconde calme)
+        # on remonte doucement (environ +1 fps/quality par seconde calme)
         if self.attente_lissee < LIMITE_QUEUE_BASSE:
             self.calme += 1
             if self.calme >= self.fps:
-                self.fps = min(self.max_fps, self.fps + 1)
+                # on détermine si on augmente les fps ou la quality
+                priority = self.table_backpressure_priority[self.backpressure_priority]
+                if priority == "fps":
+                    if self.fps >= self.max_fps:
+                        # les fps sont déjà au maximum, on augmente la qualité
+                        self.change_quality(min(MAX_QUALITY, self.quality + 1))
+                    else:
+                        self.fps = min(self.max_fps, self.fps + 1)
+                else:
+                    if self.quality == MAX_QUALITY:
+                        # la qualité est déjà au maximum, on augmente les fps
+                        self.fps = min(self.max_fps, self.fps + 1)
+                    else:
+                        self.change_quality(min(MAX_QUALITY, self.quality + 1))
                 self.calme = 0
         else:
             self.calme = 0
@@ -108,6 +167,7 @@ class Camera:
         queue = websocketpeer.get_output_queue("camera")
 
         self.start_camera()
+        print("Caméra démarrée")
 
         try:
             while True:
@@ -125,7 +185,10 @@ class Camera:
                     continue
 
                 # TODO ajouter un vérificateur d'option activé
-                image = await asyncio.to_thread(self.capture_and_get)  # dans un thread séparé car la capture est bloquante
+                self.capture = asyncio.create_task(asyncio.to_thread(self.capture_and_get)) # dans un thread séparé car la capture est bloquante
+                #self.capture = asyncio.to_thread(self.capture_and_get)
+                await asyncio.shield(self.capture)
+                image = self.capture.result()
 
                 # on vérifie que le client est toujours connecté (il peut s'être déconnecté entre temps
                 if websocketpeer.connexion_active is None:
@@ -135,27 +198,21 @@ class Camera:
                     queue.put_nowait(websocketpeer.create_commande({"type":"camera_image"}, image))
                 except asyncio.QueueFull:
                     print("Queue caméra pleine !")    # ne devrait pas arriver, la régulation freine bien avant
+                self.capture = None
 
         finally:    # permet de gérer le stop lors du ctrl c (asyncio.CancelledError)
+            print("fermeture Camera en cours")
+            if self.capture is not None:
+                await asyncio.wait([self.capture], timeout=5)
             self.stop_camera()
             self.picam2.close()
+            print("Camera fermée")
 
     async def reset(self, requete:dict):
         # note : on ne reset pas les fps
         self.attente_lissee = 0.0
         self.backpressure = False
         self.calme = 0
-
-    async def set_fps_max(self, requete:dict):
-        # il s'agit normalement d'une requête du client pour caler le débit à ses fps
-        # les fps_max ne peuvent pas dépasser FPS_MAX
-        new_fps = int(requete["commande"]["fps"])
-        new_fps = max(new_fps, MIN_FPS)
-        new_fps = min(new_fps, MAX_FPS)
-        self.max_fps = new_fps
-
-        # on change aussi les fps actuels, car reguler ne fait que les augmenter
-        self.fps = min(self.max_fps, self.fps)
 
     async def command_handler(self):
         queue = websocketpeer.get_input_queue("camera")
@@ -172,7 +229,10 @@ class Camera:
                 print(f"Caméra : type invalide : {requete}")
                 continue
 
-            await self.type_handler[requete["commande"]["type"]](requete)
+            try:
+                await self.type_handler[requete["commande"]["type"]](requete)
+            except Exception as e:
+                print(f"Camera : erreur survenue lors de la requête : {requete}.\nLe message d'erreur est : {e}")
 
 
     def start(self):
