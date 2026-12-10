@@ -171,9 +171,10 @@ class Camera:
 
         try:
             while True:
+                utilisateur = websocketpeer.get_utilisateur_actuel()
                 await self.sleep()
 
-                if websocketpeer.connexion_active is None:
+                if not websocketpeer.est_utilisateur_connecte(utilisateur):
                     # personne de connecté : on ne capture pas et on repart d'un état propre
                     # note : on ne reset pas les fps
                     self.attente_lissee = 0.0
@@ -190,8 +191,8 @@ class Camera:
                 await asyncio.shield(self.capture)
                 image = self.capture.result()
 
-                # on vérifie que le client est toujours connecté (il peut s'être déconnecté entre temps
-                if websocketpeer.connexion_active is None:
+                # on vérifie que le client est toujours connecté (il peut s'être déconnecté entre temps)
+                if not websocketpeer.est_utilisateur_connecte(utilisateur):
                     continue
 
                 try:

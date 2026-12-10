@@ -1,9 +1,14 @@
+# Note : les modules doivent vérifier pin_bon (seulement pour ceux qui ne passent pas par les receive_queue) et vérifier qu'une connexion est active avant d'envoyer
+# Il faut aussi bien vérifier que le websocket du début est bien celui de fin (sinon cela veut dire que le client a changé)
+# Si des données sont envoyées alors que personne n'est connecté, c'est le prochain client qui le recevra
+
 import asyncio
 
 import websockets
 from websockets.asyncio.server import serve
 import json
 import time
+from save.Save import save
 
 # zone macros
 PING_TIME = 5   # temps entre les ping
@@ -17,15 +22,20 @@ TAILLE_PAQUET = 64 * 1024  # 65536 octets (64ko)
 TAILLE_MAX_PAQUET_ENTRANT = TAILLE_PAQUET * 2
 PAQUETS_ENTRANT_EN_ATTENTE_MAX = 100    # backpressure si atteint
 
+COOLDOWN_PIN = 5    # temps entre les essais pour entrer le pin, en sec
+
 class WebSocketPeer:
     # TODO faire une fonction d'envoi qui vérifie la taille avant envoi
     def __init__(self):
         self.connexion_active = None    # une seule connexion autorisée
+        self.pin_bon = False
+        self.pin_cooldown = time.monotonic() - COOLDOWN_PIN
         self.last_ping = 0
 
         # type handler contient toutes les fonctions à appeler selon le type de requête
         # note : toutes les fonctions doivent avoir en paramètre uniquement self et requête (de la forme {"commande":{"type"}, "data"}
-        self.type_handler = {"ping":self.ping}
+        self.type_handler = {"ping":self.ping, "try_pin":self.try_pin, "changer_pin":self.changer_pin}
+        self.type_without_pin = ["ping", "try_pin"]
 
         self._send_queue = {}    # contient des Queue : chaque module a sa liste identifiée par sa clé (voir Camera.py pour exemple)
         self._receive_queue = {} # contient des Queue : chaque module a sa liste identifiée par sa clé
@@ -36,8 +46,40 @@ class WebSocketPeer:
         print("Ping reçu")
         pass
 
-    def est_utilisateur_connecte(self) -> bool:
-        return self.connexion_active is not None
+    async def try_pin(self, requete):
+        try:
+            # on check d'abord le cooldown
+            if time.monotonic() - self.pin_cooldown < COOLDOWN_PIN:
+                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"cooldown", "type": "try_pin"}, bytearray()))
+                return
+
+            pin = str(requete["commande"]["pin"])
+            if pin == str(save.get_save("pin")):
+                # l'utilisateur peut se connecter
+                self.pin_bon = True
+                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"good", "type": "try_pin"}, bytearray()))
+            else:
+                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"bad", "type": "try_pin"}, bytearray()))
+                self.pin_cooldown = time.monotonic()
+        except Exception as e:
+            print(f"try_pin error : {e}")
+            self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"bad", "type": "try_pin"}, bytearray()))
+
+    async def changer_pin(self, requete):
+        try:
+            if save.set_save("pin", str(requete["commande"]["pin"])):
+                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"good", "type": "changer_pin"}, bytearray()))
+            else:
+                self.get_output_queue("serveur").put_nowait(self.create_commande({"rep": "bad", "type": "changer_pin"}, bytearray()))
+        except Exception as e:
+            print(f"changer_pin error : {e}")
+            self.get_output_queue("serveur").put_nowait(self.create_commande({"rep":"bad", "type": "changer_pin"}, bytearray()))
+
+    def est_utilisateur_connecte(self, websocket) -> bool:
+        return self.connexion_active is not None and self.pin_bon and self.connexion_active == websocket
+
+    def get_utilisateur_actuel(self):
+        return self.connexion_active
 
     def add_io_queues(self, nom_module:str):
         # fonction qui permet à un module d'écouter et envoyer des commandes sur le réseau
@@ -46,6 +88,7 @@ class WebSocketPeer:
         if nom_module in self._send_queue.keys() or nom_module in self._receive_queue.keys():
             raise ValueError(f"le nom de module '{nom_module}' est déjà pris")
 
+        # maxsize à 0 pour que put soit toujours instantané (utilise sinon io_queues_full_clear pourrait être appelée entre le "is self.connexion_active" et le "queue.put" d'un module)
         self._send_queue[nom_module] = asyncio.Queue(maxsize=0)
         self._receive_queue[nom_module] = asyncio.Queue(maxsize=0)
 
@@ -89,6 +132,15 @@ class WebSocketPeer:
             raise ValueError(f"la clé 'type' n'est pas dans la commande : {commande}")
         return {"commande":commande, "data":data}
 
+    async def timeout_pin(self, websocket):
+        try:
+            await asyncio.sleep(10)
+
+            if websocket == self.connexion_active and not self.pin_bon:
+                await websocket.close()
+        except asyncio.CancelledError:  # Cancelled
+            return
+
     async def handler(self, websocket:websockets.ServerConnection):
         # fonction appelée à chaque connexion
 
@@ -100,11 +152,14 @@ class WebSocketPeer:
             return
 
         print(f"Nouvelle connexion par {websocket.remote_address}")
+        #self.io_queues_full_clear()  # on jette tout ce qui a été déposé hors connexion
         self.connexion_active = websocket
 
         # on reset le temps
         self.last_ping = time.monotonic()
 
+        # on lance une tâche qui va déconnecter le client si celui-ci n'entre pas le bon pin dans les 10 sec
+        timeout_pin = asyncio.create_task(self.timeout_pin(websocket))
         try:
             async for message in websocket: # boucle infinie
                 # on reset le temps
@@ -131,6 +186,12 @@ class WebSocketPeer:
                         await websocket.close(1008, "La requête ne contient pas la clé 'type'")
                         break
 
+                    # on vérifie que le client a mis le bon pin
+                    if not self.pin_bon and (not requete["type"] in self.type_without_pin or "for" in requete.keys()):
+                        print(f"La requête ne peut pas être exécutée sans avoir envoyé le pin, le message était {message}")
+                        await websocket.close(1008, "pin requis")
+                        break
+
                     # si la requête contient un for, c'est pour un module, sinon c'est pour websocketpeer
                     if "for" in requete.keys():
                         if requete["for"] not in self._receive_queue.keys():
@@ -149,18 +210,24 @@ class WebSocketPeer:
 
                     else:
                         # on appelle la bonne fonction en fonction du type de la requête
+                        # penser à mettre un try pour éviter le crash
                         await self.type_handler[requete["type"]](self.create_commande(requete, self.data.copy()))
                         self.data.clear()
 
                 else:
                     # bytes reçus, on l'ajoute au data
+                    if not self.pin_bon:
+                        await websocket.close(1008, "pin requis")
+                        break
                     self.data.extend(message)
+
 
         except websockets.ConnectionClosed:
             pass
 
         finally:
             self.connexion_active = None
+            self.pin_bon = False
             self.data.clear()
 
             # on clear les queues
@@ -169,6 +236,10 @@ class WebSocketPeer:
             # on envoie aussi un reset aux modules
             self.io_queues_send_reset()
 
+            # on arrête le timeout
+            if not timeout_pin.done():
+                timeout_pin.cancel()
+                await timeout_pin
             print("Connexion fermée")
 
 
@@ -284,7 +355,12 @@ class WebSocketPeer:
                 if pending:
                     # on attend que les get se terminent
                     # note : comme gather prend une tâche par paramètre et non une liste, on utilise *
+                    websocket_actuel = self.connexion_active
                     await asyncio.gather(*pending, return_exceptions=True)
+
+                    if websocket_actuel != self.connexion_active:
+                        # un autre s'est connecté depuis, on jette
+                        continue
 
                 for task in done:
                     element_envoi = task.result()
