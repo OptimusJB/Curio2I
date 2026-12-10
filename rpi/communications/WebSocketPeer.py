@@ -362,8 +362,8 @@ class WebSocketPeer:
 
                 queues_tasks.clear()
                 # on redécouvre les queues (c'est uniquement à ce moment que les nouvelles arrivent
-                for element in self._send_queue.values():
-                    queues_tasks.append(asyncio.create_task(element.get()))
+                for nom, element in self._send_queue.items():
+                    queues_tasks.append(asyncio.create_task(element.get(), name=nom))
 
                 # si la liste des queues est vide, on attend et on recommence
                 if len(queues_tasks) == 0:
@@ -386,6 +386,10 @@ class WebSocketPeer:
                         continue
 
                 for task in done:
+                    # si le pin n'a pas été validé, on ne traite que les envois du serveur et on jette le reste
+                    if not self.pin_bon and task.get_name() != "serveur":
+                        print(f"Le module '{task.get_name()}' a envoyé avant la validation du pin : jeté")
+                        continue
                     element_envoi = task.result()
                     if await self.envoyer(self.connexion_active, element_envoi) == -1:
                         # erreur réseau, on stoppe tout
