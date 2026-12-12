@@ -1,6 +1,5 @@
 # Note : les modules doivent vérifier pin_bon (seulement pour ceux qui ne passent pas par les receive_queue) et vérifier qu'une connexion est active avant d'envoyer
 # Il faut aussi bien vérifier que le websocket du début est bien celui de fin (sinon cela veut dire que le client a changé)
-# Si des données sont envoyées alors que personne n'est connecté, c'est le prochain client qui le recevra
 
 import asyncio
 
@@ -361,8 +360,10 @@ class WebSocketPeer:
                     continue
 
                 queues_tasks.clear()
+                queue = dict(self._send_queue)  # on fait une copie (important pour la vérification que les queues sont toujours valides plus tard)
+
                 # on redécouvre les queues (c'est uniquement à ce moment que les nouvelles arrivent
-                for nom, element in self._send_queue.items():
+                for nom, element in queue.items():
                     queues_tasks.append(asyncio.create_task(element.get(), name=nom))
 
                 # si la liste des queues est vide, on attend et on recommence
@@ -388,8 +389,14 @@ class WebSocketPeer:
                 for task in done:
                     # si le pin n'a pas été validé, on ne traite que les envois du serveur et on jette le reste
                     if not self.pin_bon and task.get_name() != "serveur":
-                        print(f"Le module '{task.get_name()}' a envoyé avant la validation du pin : jeté")
+                        #print(f"Le module '{task.get_name()}' a envoyé avant la validation du pin : jeté")
                         continue
+
+                    # on vérifie que la queue est toujours à jour (possible que non à cause du wait(queue_tasks)
+                    if queue[task.get_name()] != self._send_queue[task.get_name()]:
+                        print(f"Tentative d'envoi sur queue datée, on ignore")
+                        continue
+
                     element_envoi = task.result()
                     if await self.envoyer(self.connexion_active, element_envoi) == -1:
                         # erreur réseau, on stoppe tout
