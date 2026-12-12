@@ -23,16 +23,25 @@ var next_id = 0	# id dans wait_queue
 var liste_envoi = []	# éléments en attente d'envoi sur le réseau
 
 var connected = false # égal à true si connecté
+var connected_pin = false
 var connecting = false # égal à true si en train de se conencter
 
 var buffer_data = PackedByteArray()
 
+var pin = "######"
+
 # signals
 signal reception_reponse(rep)	# émis lorsqu'une réponse est arrivée
-signal connexion_on
-signal connexion_off
-signal connexion_fail
+signal connexion_on		# émis quand connexion établie
+signal connexion_off(code:int)	# émis quand connexion perdue
+signal connexion_fail	# émis quand échec de connexion
+signal connexion_pin	# émis quand pin bon
 
+func est_connecte():
+	# returne true si le socket est connecté avec pin
+	# note : normalement get_ready_state ne sert pas mais on le met quand même au cas où
+	return socket.get_ready_state() == socket.STATE_OPEN and connected_pin
+	
 func est_commande_valide(commande:Dictionary) -> bool:
 	# on vérifie si c'est un dictionnaire
 	if commande is not Dictionary:
@@ -125,6 +134,10 @@ func send(requete:Dictionary):
 	if not est_requete_valide(requete):
 		return
 	
+	if socket.get_ready_state() != socket.STATE_OPEN:
+		push_error("deconnecté")
+		return
+	
 	var commande = requete["commande"]
 	var data = requete["data"]
 		
@@ -143,17 +156,34 @@ func ping(data):
 func init_socket():
 	socket.inbound_buffer_size = LIMITE_HAUTE
 	socket.outbound_buffer_size = LIMITE_HAUTE
+
+func on_connected():
+	# on envoie le pin
+	var rep = await send_and_receive(create_requete({"type":"try_pin", "pin":pin}, PackedByteArray()))
+	if not rep:
+		print("échec de la négociation du pin")
+		return
+	if rep["commande"]["rep"] != "good":
+		push_error("rep pas à good")
+		return
+	
+	# on envoie le signal de connexion pin
+	connexion_pin.emit()
+	connected_pin = true
 	
 func _ready():
 	init_socket()
-	se_connecter()
+	connexion_on.connect(on_connected)
+	se_connecter("123456")
 	
-func se_connecter():
+func se_connecter(pin_connexion:String):
 	if socket.get_ready_state() != socket.STATE_CLOSED:
 		push_error("socket déjà en mode connecté")
 		return
+	pin = pin_connexion
 	socket.connect_to_url("ws://192.168.1.56:25565")
 	connecting = true
+	connected_pin = false
 	last_ping_received = Time.get_ticks_msec()
 
 func create_requete(commande:Dictionary, data:PackedByteArray):
@@ -275,17 +305,18 @@ func _process(delta: float) -> void:
 					finished += 1
 					
 		elif state == WebSocketPeer.STATE_CLOSED:
+			var code = socket.get_close_code()
+			var reason = socket.get_close_reason()
 			if not connected and not connecting:
 				return
 			
 			if connected:
-				connexion_off.emit()
+				connexion_off.emit(code)
 			elif connecting:
 				connexion_fail.emit()
 			connected = false
 			connecting = false
-			var code = socket.get_close_code()
-			var reason = socket.get_close_reason()
+			
 			print("WebSocket fermé, code : %d, raison : %s. Propre: %s" % [code, reason, code != -1])
 			
 			# on reset différents trucs
@@ -302,6 +333,7 @@ func _process(delta: float) -> void:
 			
 		elif state == WebSocketPeer.STATE_CLOSING:
 			# on continue de poll pour atteindre une fermeture propre
+			connected_pin = false
 			break
 		elif state == WebSocketPeer.STATE_CONNECTING:
 			break
