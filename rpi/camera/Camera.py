@@ -14,7 +14,9 @@ LISSAGE = 0.3              # poids de la mesure la plus récente dans la moyenne
 MAX_FPS = 60
 MIN_FPS = 1
 
-MAX_QUALITY = 70    # nombre entre 0 et 100. 100 est la meilleure qualité d'image
+MAX_QUALITY = 80    # nombre entre 0 et 100. 100 est la meilleure qualité d'image
+# note : max_quality doit être assez petit de manière à ce que les fps max soient accessibles à cette qualité
+#(sinon en mode "quality", l'augmentation de la qualité risque de faire baisser les fps)
 MIN_QUALITY = 20
 
 class Camera:
@@ -23,14 +25,15 @@ class Camera:
     def __init__(self):
         self.picam2 = picamera2.Picamera2()
         self.config = self.picam2.create_video_configuration(
-            main={"size": (1920, 1080), "format": "RGB888"},
+            main={"size": (1280, 720), "format": "RGB888"},
+            #main={"size": (1920, 1080), "format": "RGB888"},
             controls={"FrameDurationLimits": (int((1/MAX_FPS)*1e6), int((1/MAX_FPS)*1e6))},
         )
         self.picam2.configure(self.config)
         self.change_quality(MAX_QUALITY)
 
         self.table_backpressure_priority = {0:"fps", 1:"quality"}
-        self.backpressure_priority = 0  # détermine qui des fps ou de la qualité sera baissée en premier en cas de backpressure
+        self.backpressure_priority = 1  # détermine qui des fps ou de la qualité sera baissée en premier en cas de backpressure
 
         self.fps = 30   # vitesse de boucle et d'envoi voulu
         self.max_fps_client = MAX_FPS   # fps max demandé par le client
@@ -164,6 +167,7 @@ class Camera:
         if attente >= LIMITE_QUEUE_HAUTE:
             # backpressure : réaction immédiate sur les fps ou la quality
             priority = self.table_backpressure_priority[self.backpressure_priority]
+            #print("backpressure caméra")
             if priority == "fps":
                 if self.fps == MIN_FPS:
                     # les fps sont déjà au minimum, on baisse la qualité à la place
@@ -194,9 +198,13 @@ class Camera:
                 if priority == "quality":
                     # les fps sont protégés, donc on les remonte en priorité
                     if self.fps >= fps_max_effectif:
+                            
                         # les fps sont au maximum, donc on augmente la qualité
                         # (note : si les fps actuels sont proches de la limite du rpi, augmenter la qualité peut faire baisser les fps)
-                        self.change_quality(min(self.max_quality_client, self.quality + 2))
+                        # on augmente donc la qualité seulement si la capacité du rpi dépasse d'au moins 5% les fps max
+                        cible = min(self.max_fps_client, MAX_FPS)
+                        if self.max_fps_rpi >= 1.05 * cible:
+                            self.change_quality(min(self.max_quality_client, self.quality + 2))
                     else:
                         self.fps = min(fps_max_effectif, self.fps + 1)
                 else:
@@ -216,6 +224,9 @@ class Camera:
 
         try:
             while True:
+                #print("fps_max : " + str(self.fps))
+                #print("quality : " + str(self.quality))
+                #print(self.max_fps_client)
                 utilisateur = websocketpeer.get_utilisateur_actuel()
                 await self.sleep()
 
